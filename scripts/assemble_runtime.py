@@ -3,7 +3,7 @@
 """组装 NexaChat 用的 Signal 运行时包：signal-cli + jlink 裁剪的 Temurin JRE + 补丁版 libsignal 原生库。
 
 用法：
-  assemble_runtime.py --target <win32-x64|darwin-arm64> --version <包版本> --out <目录> --tar <tar.gz>
+  assemble_runtime.py --target <win32-x64|darwin-arm64|darwin-x64> --version <包版本> --out <目录> --tar <tar.gz>
       --jdk <JDK 目录> --jdk-url <下载地址> --jdk-sha256 <hex> --jdk-source-url <源码包地址>
       --signal-cli <signal-cli-<版本>.tar.gz> --patched-jar <本平台补丁版 libsignal-client jar>
       --native <补丁版原生库> --patch <补丁文件> --patch-commit <本仓库提交> --natives-run <编译原生库的运行地址>
@@ -60,6 +60,13 @@ TARGETS = {
         "native": "libsignal_jni.dylib",
         "built": "libsignal_jni_aarch64.dylib",
         "sqlite": "org/sqlite/native/Mac/aarch64/",
+        "sqlite_native": "libsqlitejdbc.dylib",
+        "java": "jre/bin/java",
+    },
+    "darwin-x64": {
+        "native": "libsignal_jni.dylib",
+        "built": "libsignal_jni_amd64.dylib",
+        "sqlite": "org/sqlite/native/Mac/x86_64/",
         "sqlite_native": "libsqlitejdbc.dylib",
         "java": "jre/bin/java",
     },

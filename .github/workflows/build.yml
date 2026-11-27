@@ -5,7 +5,8 @@
 # 日志级别、行号表都由脚本设置），工具链版本取 libsignal 的 rust-toolchain。
 # Linux 用 ubuntu-22.04（glibc 2.35），与官方 Linux 构建镜像 ubuntu:jammy 一致；macos-15 标准机是 Apple Silicon。
 # 构件：native-<平台>（单个原生库 + 构建环境）；libsignal-client-<版本>-patched（换好原生库的 jar、校验值、补丁）。
-# 最后在三个平台上各用替换后的 jar 跑一次冒烟测试（scripts/Smoke.java）。
+# 最后在四个平台上各用替换后的 jar 跑一次冒烟测试（scripts/Smoke.java）；macos-x64 在 Apple Silicon 机上
+# 交叉编译（CARGO_BUILD_TARGET=x86_64-apple-darwin）并经 Rosetta 2 跑冒烟。
 name: libsignal (patched)
 
 on:
@@ -48,6 +49,10 @@ jobs:
           - platform: macos-arm64
             os: macos-15
             lib: libsignal_jni_aarch64.dylib
+          - platform: macos-x64
+            os: macos-15
+            lib: libsignal_jni_amd64.dylib
+            cargo_target: x86_64-apple-darwin
           - platform: linux-x64
             os: ubuntu-22.04
             lib: libsignal_jni_amd64.so
@@ -78,7 +83,16 @@ jobs:
         working-directory: libsignal
         run: |
           rustup toolchain install "$(cat rust-toolchain)" --profile minimal
+          if [ -n "${{ matrix.cargo_target }}" ]; then
+            rustup target add --toolchain "$(cat rust-toolchain)" "${{ matrix.cargo_target }}"
+          fi
           rustc -vV
+
+      - name: 交叉编译说明（macos-x64 在 Apple Silicon 机上交叉出 x86_64）
+        if: matrix.platform == 'macos-x64'
+        run: |
+          # Apple clang 与 Rust 都原生支持 mac→mac 交叉目标；build_jni.sh 尊重 CARGO_BUILD_TARGET，
+          # 产物名按 copy_built_library 的约定是 libsignal_jni_amd64.dylib（suffix=amd64）。
 
       - name: 依赖（nasm、protoc）
         if: runner.os == 'Windows'
@@ -106,6 +120,8 @@ jobs:
 
       - name: 编译（java/build_jni.sh desktop）
         working-directory: libsignal
+        env:
+          CARGO_BUILD_TARGET: ${{ matrix.cargo_target }}
         run: java/build_jni.sh desktop
 
       - name: 收集
@@ -198,10 +214,16 @@ jobs:
         include:
           - platform: windows-x64
             os: windows-2025
+            java_arch: x64
           - platform: macos-arm64
             os: macos-15
+            java_arch: aarch64
+          - platform: macos-x64
+            os: macos-15
+            java_arch: x64
           - platform: linux-x64
             os: ubuntu-22.04
+            java_arch: x64
     defaults:
       run:
         shell: bash
@@ -210,10 +232,15 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: 装 Rosetta 2（macos-x64 冒烟在 Apple Silicon 机上经 Rosetta 跑 x64 java）
+        if: matrix.platform == 'macos-x64'
+        run: softwareupdate --install-rosetta --agree-to-license
+
       - uses: actions/setup-java@v6
         with:
           distribution: temurin
           java-version: '25'
+          architecture: ${{ matrix.java_arch }}
 
       - uses: actions/download-artifact@v8
         with:

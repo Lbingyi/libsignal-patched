@@ -4,7 +4,7 @@
 
 用法：test_runtime.py <运行时目录> --classes <Smoke.class、SqliteSmoke.class 所在目录> [--no-link]
 
-先查二进制：macOS 包里的 Mach-O 全部只有 arm64，native/ 里的原生库只依赖系统库；Windows 原生库依赖的 VC 运行库都在
+先查二进制：macOS 包里的 Mach-O 按目标全部只有 arm64 或 x86_64，native/ 里的原生库只依赖系统库；Windows 原生库依赖的 VC 运行库都在
 jre/bin（加载 native/ 里的 dll 时按 java.exe 所在目录找依赖，干净的 Windows 上也能加载）。
 然后与 NexaChat 主机启动 signal-cli 的方式一致：包里的 jre/bin/java、-Djava.library.path=native、VERSION.json 的 jvmArgs
 （${native}、${root} 换成绝对路径）、classpath.txt 的顺序：
@@ -29,9 +29,11 @@ import tempfile
 import threading
 import time
 
-NATIVE = {"win32-x64": "signal_jni.dll", "darwin-arm64": "libsignal_jni.dylib"}
-SQLITE_NATIVE = {"win32-x64": "sqlitejdbc.dll", "darwin-arm64": "libsqlitejdbc.dylib"}
-JAVA = {"win32-x64": ["jre", "bin", "java.exe"], "darwin-arm64": ["jre", "bin", "java"]}
+NATIVE = {"win32-x64": "signal_jni.dll", "darwin-arm64": "libsignal_jni.dylib", "darwin-x64": "libsignal_jni.dylib"}
+SQLITE_NATIVE = {"win32-x64": "sqlitejdbc.dll", "darwin-arm64": "libsqlitejdbc.dylib", "darwin-x64": "libsqlitejdbc.dylib"}
+JAVA = {"win32-x64": ["jre", "bin", "java.exe"], "darwin-arm64": ["jre", "bin", "java"], "darwin-x64": ["jre", "bin", "java"]}
+# lipo -archs 对两个 mac 架构的期望输出
+MACHO_ARCH = {"darwin-arm64": ["arm64"], "darwin-x64": ["x86_64"]}
 
 
 def fail(msg):
@@ -46,7 +48,7 @@ def run(cmd, timeout=120, **kw):
 MACHO_MAGIC = {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
 
 
-def check_macos_binaries(root, natives):
+def check_macos_binaries(root, natives, expected_archs):
     machos = []
     for dirpath, _, filenames in os.walk(root):
         for n in filenames:
@@ -58,9 +60,9 @@ def check_macos_binaries(root, natives):
                     machos.append(path)
     for path in machos:
         code, out, err = run(["lipo", "-archs", path])
-        if code != 0 or out.split() != ["arm64"]:
-            fail(f"{os.path.relpath(path, root)} 的架构不是只有 arm64: {out.strip()}{err.strip()}")
-    print(f"[test] {len(machos)} 个 Mach-O 都只有 arm64")
+        if code != 0 or out.split() != expected_archs:
+            fail(f"{os.path.relpath(path, root)} 的架构不是只有 {'/'.join(expected_archs)}: {out.strip()}{err.strip()}")
+    print(f"[test] {len(machos)} 个 Mach-O 都只有 {'/'.join(expected_archs)}")
     for native in natives:
         # otool -L 先列出 dylib 自己的安装名（编译机上的路径），要去掉
         install_name = run(["otool", "-D", native])[1].splitlines()[1:]
@@ -154,8 +156,8 @@ def main():
     natives = sorted(os.path.join(native_dir, n) for n in os.listdir(native_dir))
     if natives != sorted([native, sqlite_native]):
         fail(f"native/ 里应只有 {NATIVE[target]} 和 {SQLITE_NATIVE[target]}: {os.listdir(native_dir)}")
-    if target == "darwin-arm64":
-        check_macos_binaries(root, natives)
+    if target.startswith("darwin"):
+        check_macos_binaries(root, natives, MACHO_ARCH[target])
     else:
         check_windows_binaries(root, natives, native)
 

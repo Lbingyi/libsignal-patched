@@ -8,7 +8,7 @@
   libsignal-client-<版本>.jar          三个平台的补丁版原生库，直接覆盖 signal-cli 的 lib/ 里的同名文件
   <平台>/libsignal-client-<版本>.jar   只带这一个平台原生库的精简版，同样直接覆盖
 
-原版 jar 里没有对应补丁版的原生库（macOS x86_64 的 libsignal_jni_amd64.dylib）一律删掉：
+原版 jar 里的原生库如果没有对应补丁版（理论情况）一律删掉：
 宁可在那个平台上加载失败，也不要悄悄用回会回退直连的原版。
 其余条目（类文件、清单）原样照搬，时间戳和压缩方式不变。
 """
@@ -22,6 +22,7 @@ import zipfile
 PLATFORMS = {
     "windows-x64": "signal_jni_amd64.dll",
     "macos-arm64": "libsignal_jni_aarch64.dylib",
+    "macos-x64": "libsignal_jni_amd64.dylib",
     "linux-x64": "libsignal_jni_amd64.so",
 }
 
