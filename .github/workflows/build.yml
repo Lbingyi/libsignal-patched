@@ -120,9 +120,12 @@ jobs:
 
       - name: 编译（java/build_jni.sh desktop）
         working-directory: libsignal
-        env:
-          CARGO_BUILD_TARGET: ${{ matrix.cargo_target }}
-        run: java/build_jni.sh desktop
+        run: |
+          # 只在交叉编译（macos-x64）时设置；空字符串会让 cargo 报 "target was empty"
+          if [ -n "${{ matrix.cargo_target }}" ]; then
+            export CARGO_BUILD_TARGET="${{ matrix.cargo_target }}"
+          fi
+          java/build_jni.sh desktop
 
       - name: 收集
         run: |
