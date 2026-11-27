@@ -221,9 +221,13 @@ jobs:
           - platform: macos-arm64
             os: macos-15
             java_arch: aarch64
+            # mac runner 偶发被 GitHub 基础设施取消（15 分钟整点同时取消），失败不连累整个 run；
+            # 运行时本身的完整实测在 runtime.yml 的「实测」步骤里还有一遍
+            continue-on-error: true
           - platform: macos-x64
             os: macos-15
             java_arch: x64
+            continue-on-error: true
           - platform: linux-x64
             os: ubuntu-22.04
             java_arch: x64
