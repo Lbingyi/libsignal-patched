@@ -1,0 +1,396 @@
+diff --git a/lib/src/main/java/org/asamk/signal/manager/Manager.java b/lib/src/main/java/org/asamk/signal/manager/Manager.java
+index 82d42ed..3c9826f 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/Manager.java
++++ b/lib/src/main/java/org/asamk/signal/manager/Manager.java
+@@ -346,6 +346,22 @@ public interface Manager extends Closeable {
+             boolean blocked
+     ) throws GroupNotFoundException, IOException, NotPrimaryDeviceException;
+ 
++    /**
++     * ChatDeck: write the local archive flag of a contact and push it through storage sync.
++     */
++    void setContactArchived(
++            RecipientIdentifier.Single recipient,
++            boolean archived
++    ) throws IOException, UnregisteredRecipientException;
++
++    /**
++     * ChatDeck: write the local archive flag of a group and push it through storage sync.
++     */
++    void setGroupArchived(
++            GroupId groupId,
++            boolean archived
++    ) throws GroupNotFoundException, IOException;
++
+     /**
+      * Change the expiration timer for a contact
+      */
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/ContactHelper.java b/lib/src/main/java/org/asamk/signal/manager/helper/ContactHelper.java
+index 97b83e6..7d63c58 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/ContactHelper.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/ContactHelper.java
+@@ -46,6 +46,15 @@ public class ContactHelper {
+         account.getContactStore().storeContact(recipientId, builder.build());
+     }
+ 
++    /**
++     * ChatDeck: set the local archive flag of a contact, the caller pushes it through storage sync.
++     */
++    public void setContactArchived(final RecipientId recipientId, final boolean archived) {
++        var contact = account.getContactStore().getContact(recipientId);
++        final var builder = contact == null ? Contact.newBuilder() : Contact.newBuilder(contact);
++        account.getContactStore().storeContact(recipientId, builder.withIsArchived(archived).build());
++    }
++
+     public void setExpirationTimer(RecipientId recipientId, int messageExpirationTimer) {
+         var contact = account.getContactStore().getContact(recipientId);
+         if (contact != null && contact.messageExpirationTime() == messageExpirationTimer) {
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/GroupHelper.java b/lib/src/main/java/org/asamk/signal/manager/helper/GroupHelper.java
+index 0144dd0..d35adaa 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/GroupHelper.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/GroupHelper.java
+@@ -458,6 +458,25 @@ public class GroupHelper {
+         context.getJobExecutor().enqueueJob(new SyncStorageJob());
+     }
+ 
++    /**
++     * ChatDeck: set the local archive flag of a group, the caller pushes it through storage sync.
++     * v1 groups keep the flag in a column, v2 groups in their storage record.
++     */
++    public void setGroupArchived(final GroupId groupId, final boolean archived) throws GroupNotFoundException {
++        final var group = account.getGroupStore().getGroup(groupId);
++        if (group == null) {
++            throw new GroupNotFoundException(groupId);
++        }
++        if (group instanceof GroupInfoV1 groupV1) {
++            groupV1.archived = archived;
++            account.getGroupStore().updateGroup(groupV1);
++        } else if (group instanceof GroupInfoV2 groupV2) {
++            account.getGroupStore().setGroupArchived(groupV2.getGroupId(), archived);
++        } else {
++            throw new GroupNotFoundException(groupId);
++        }
++    }
++
+     public void setGroupBlocked(final GroupId groupId, final boolean blocked) throws GroupNotFoundException {
+         setGroupBlocked(groupId, blocked, blocked ? System.currentTimeMillis() : 0);
+     }
+diff --git a/lib/src/main/java/org/asamk/signal/manager/helper/StorageHelper.java b/lib/src/main/java/org/asamk/signal/manager/helper/StorageHelper.java
+index 8438cdb..464613d 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/helper/StorageHelper.java
++++ b/lib/src/main/java/org/asamk/signal/manager/helper/StorageHelper.java
+@@ -1,5 +1,6 @@
+ package org.asamk.signal.manager.helper;
+ 
++import org.asamk.signal.manager.api.GroupId;
+ import org.asamk.signal.manager.api.GroupIdV1;
+ import org.asamk.signal.manager.api.GroupIdV2;
+ import org.asamk.signal.manager.api.Pair;
+@@ -23,6 +24,7 @@ import org.signal.core.models.storageservice.StorageKey;
+ import org.signal.core.util.SetUtil;
+ import org.signal.libsignal.protocol.InvalidKeyException;
+ import org.signal.network.service.StorageServiceService;
++import org.signal.network.service.StorageServiceService.ManifestResult;
+ import org.signal.network.service.StorageServiceService.ManifestIfDifferentVersionResult;
+ import org.signal.network.service.StorageServiceService.WriteStorageRecordsResult;
+ import org.slf4j.Logger;
+@@ -630,6 +632,123 @@ public class StorageHelper {
+         return storageIds;
+     }
+ 
++    /**
++     * ChatDeck: push already existing local storage records to the storage service, so a
++     * changed archive flag reaches the phone.
++     *
++     * syncDataWithStorage() only uploads records that are missing remotely and
++     * forcePushToStorage() is limited to the primary device, so neither of them can carry
++     * a changed archive flag from a linked device.
++     */
++    public void pushLocalRecords(final Collection<StorageId> storageIds) throws IOException {
++        if (storageIds.isEmpty()) {
++            return;
++        }
++        final var storageKey = account.getOrCreateStorageKey();
++        if (storageKey == null) {
++            logger.warn("Cannot push storage records, storage key unknown.");
++            return;
++        }
++
++        final List<SignalStorageRecord> records;
++        try (final var connection = account.getAccountDatabase().getConnection()) {
++            records = buildLocalStorageRecords(connection, List.copyOf(storageIds));
++        } catch (SQLException e) {
++            throw new RuntimeException("Failed to read local storage records", e);
++        }
++        if (records.isEmpty()) {
++            logger.debug("No local storage records to push.");
++            return;
++        }
++        logger.debug("Pushing changed storage records: {}",
++                records.stream().map(r -> r.getId().getType() + ":" + r.getId().getRaw()).toList());
++
++        for (var attempt = 1; attempt <= 2; attempt++) {
++            final var baseManifest = fetchRemoteManifest(storageKey);
++            if (baseManifest == null) {
++                logger.warn("Cannot push storage records, remote manifest unavailable.");
++                return;
++            }
++            final var manifest = new SignalStorageManifest(baseManifest.version + 1,
++                    account.getDeviceId(),
++                    baseManifest.recordIkm,
++                    baseManifest.storageIds);
++            final var result = dependencies.getStorageServiceRepository()
++                    .writeStorageRecords(storageKey, manifest, records, Collections.emptyList());
++            switch (result) {
++                case WriteStorageRecordsResult.Success ignored -> {
++                    logger.debug("Pushed {} storage records, new manifest version: {}",
++                            records.size(),
++                            manifest.version);
++                    storeManifestLocally(manifest);
++                    return;
++                }
++                case WriteStorageRecordsResult.ConflictError ignored -> logger.debug(
++                        "Storage write conflict, retrying with a fresh manifest, attempt {}",
++                        attempt);
++                case WriteStorageRecordsResult.NetworkError e -> throw e.getException();
++                case WriteStorageRecordsResult.StatusCodeError e -> throw e.getException();
++                default -> throw new IllegalStateException("Unexpected value: " + result);
++            }
++        }
++        logger.warn("Failed to push storage records, manifest version keeps conflicting.");
++    }
++
++    /**
++     * ChatDeck: push the storage record of a single recipient, if it already exists remotely.
++     */
++    public void pushContactStorageRecord(final RecipientId recipientId) throws IOException {
++        final StorageId storageId;
++        try (final var connection = account.getAccountDatabase().getConnection()) {
++            storageId = account.getRecipientStore().getStorageId(connection, recipientId);
++        } catch (SQLException e) {
++            throw new RuntimeException("Failed to read recipient storage id", e);
++        }
++        if (storageId == null) {
++            logger.debug("Recipient has no storage id, archive flag is kept locally only.");
++            return;
++        }
++        pushLocalRecords(List.of(storageId));
++    }
++
++    /**
++     * ChatDeck: push the storage record of a single group, if it already exists remotely.
++     */
++    public void pushGroupStorageRecord(final GroupId groupId) throws IOException {
++        final StorageId storageId;
++        try (final var connection = account.getAccountDatabase().getConnection()) {
++            storageId = switch (groupId) {
++                case GroupIdV1 groupIdV1 -> account.getGroupStore().getGroupStorageId(connection, groupIdV1);
++                case GroupIdV2 groupIdV2 -> account.getGroupStore().getGroupStorageId(connection, groupIdV2);
++            };
++        } catch (SQLException e) {
++            throw new RuntimeException("Failed to read group storage id", e);
++        }
++        if (storageId == null) {
++            logger.debug("Group has no storage id, archive flag is kept locally only.");
++            return;
++        }
++        pushLocalRecords(List.of(storageId));
++    }
++
++    private SignalStorageManifest fetchRemoteManifest(final StorageKey storageKey) throws IOException {
++        final var result = dependencies.getStorageServiceRepository().getStorageManifest(storageKey);
++        return switch (result) {
++            case ManifestResult.Success success -> success.getManifest();
++            case ManifestResult.DecryptionError ignored -> {
++                logger.warn("Remote storage manifest couldn't be decrypted.");
++                yield null;
++            }
++            case ManifestResult.NotFoundError ignored -> {
++                logger.warn("Remote storage manifest not found.");
++                yield null;
++            }
++            case ManifestResult.NetworkError e -> throw e.getException();
++            case ManifestResult.StatusCodeError e -> throw e.getException();
++            default -> null;
++        };
++    }
++
+     private List<SignalStorageRecord> buildLocalStorageRecords(
+             final Connection connection,
+             final List<StorageId> storageIds
+diff --git a/lib/src/main/java/org/asamk/signal/manager/internal/ManagerImpl.java b/lib/src/main/java/org/asamk/signal/manager/internal/ManagerImpl.java
+index 2026c52..c8fa8a9 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/internal/ManagerImpl.java
++++ b/lib/src/main/java/org/asamk/signal/manager/internal/ManagerImpl.java
+@@ -1388,6 +1388,27 @@ public class ManagerImpl implements Manager {
+         syncRemoteStorage();
+     }
+ 
++    @Override
++    public void setContactArchived(
++            final RecipientIdentifier.Single recipient,
++            final boolean archived
++    ) throws IOException, UnregisteredRecipientException {
++        final var recipientId = context.getRecipientHelper().resolveRecipient(recipient);
++        context.getContactHelper().setContactArchived(recipientId, archived);
++        // ChatDeck: the archive flag lives in the storage sync record, push it to the phone
++        context.getStorageHelper().pushContactStorageRecord(recipientId);
++    }
++
++    @Override
++    public void setGroupArchived(
++            final GroupId groupId,
++            final boolean archived
++    ) throws GroupNotFoundException, IOException {
++        context.getGroupHelper().setGroupArchived(groupId, archived);
++        // ChatDeck: the archive flag lives in the storage sync record, push it to the phone
++        context.getStorageHelper().pushGroupStorageRecord(groupId);
++    }
++
+     @Override
+     public void setGroupsBlocked(
+             final Collection<GroupId> groupIds,
+diff --git a/lib/src/main/java/org/asamk/signal/manager/storage/groups/GroupStore.java b/lib/src/main/java/org/asamk/signal/manager/storage/groups/GroupStore.java
+index ceaaef0..69ac241 100644
+--- a/lib/src/main/java/org/asamk/signal/manager/storage/groups/GroupStore.java
++++ b/lib/src/main/java/org/asamk/signal/manager/storage/groups/GroupStore.java
+@@ -20,6 +20,7 @@ import org.signal.storageservice.storage.protos.groups.local.DecryptedGroup;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.whispersystems.signalservice.api.push.DistributionId;
++import org.whispersystems.signalservice.api.storage.SignalGroupV2Record;
+ import org.whispersystems.signalservice.api.storage.StorageId;
+ 
+ import java.io.IOException;
+@@ -242,6 +243,50 @@ public class GroupStore {
+         return resultSet.getLong("endorsement_expiration_time");
+     }
+ 
++    /**
++     * ChatDeck: the archive flag of a v2 group is only stored in the group storage record,
++     * so rewrite that record with the new flag.
++     */
++    public void setGroupArchived(final GroupIdV2 groupId, final boolean archived) {
++        try (final var connection = database.getConnection()) {
++            connection.setAutoCommit(false);
++            final byte[] storageRecord;
++            final var selectSql = (
++                    """
++                    SELECT g.storage_record
++                    FROM %s g
++                    WHERE g.group_id = ?
++                    """
++            ).formatted(TABLE_GROUP_V2);
++            try (final var statement = connection.prepareStatement(selectSql)) {
++                statement.setBytes(1, groupId.serialize());
++                storageRecord = Utils.executeQueryForOptional(statement,
++                        res -> res.getBytes("storage_record")).orElse(null);
++            }
++            final var record = SignalGroupV2Record.Companion.newBuilder(storageRecord).archived(archived).build();
++            final var storageId = getGroupStorageId(connection, groupId);
++            if (storageId != null) {
++                storeStorageRecord(connection, groupId, storageId, record.encode());
++            } else {
++                final var updateSql = (
++                        """
++                        UPDATE %s
++                        SET storage_record = ?
++                        WHERE group_id = ?
++                        """
++                ).formatted(TABLE_GROUP_V2);
++                try (final var statement = connection.prepareStatement(updateSql)) {
++                    statement.setBytes(1, record.encode());
++                    statement.setBytes(2, groupId.serialize());
++                    statement.executeUpdate();
++                }
++            }
++            connection.commit();
++        } catch (SQLException e) {
++            throw new RuntimeException("Failed update group store", e);
++        }
++    }
++
+     public void storeStorageRecord(
+             final Connection connection,
+             final GroupId groupId,
+diff --git a/src/main/java/org/asamk/signal/commands/UpdateContactCommand.java b/src/main/java/org/asamk/signal/commands/UpdateContactCommand.java
+index 481139f..8a41673 100644
+--- a/src/main/java/org/asamk/signal/commands/UpdateContactCommand.java
++++ b/src/main/java/org/asamk/signal/commands/UpdateContactCommand.java
+@@ -1,5 +1,6 @@
+ package org.asamk.signal.commands;
+ 
++import net.sourceforge.argparse4j.impl.Arguments;
+ import net.sourceforge.argparse4j.inf.Namespace;
+ import net.sourceforge.argparse4j.inf.Subparser;
+ 
+@@ -31,6 +32,12 @@ public class UpdateContactCommand implements JsonRpcLocalCommand {
+         subparser.addArgument("--nick-family-name").help("New nick family name");
+         subparser.addArgument("--note").help("New note");
+         subparser.addArgument("-e", "--expiration").type(int.class).help("Set expiration time of messages (seconds)");
++        subparser.addArgument("--archived")
++                .action(Arguments.storeTrue())
++                .help("Archive the contact, synced to the linked devices");
++        subparser.addArgument("--unarchived")
++                .action(Arguments.storeTrue())
++                .help("Unarchive the contact, synced to the linked devices");
+     }
+ 
+     @Override
+@@ -60,6 +67,16 @@ public class UpdateContactCommand implements JsonRpcLocalCommand {
+             var nickFamilyName = ns.getString("nick-family-name");
+             var note = ns.getString("note");
+             m.setContactName(recipient, givenName, familyName, nickGivenName, nickFamilyName, note);
++
++            var archived = Boolean.TRUE.equals(ns.getBoolean("archived"));
++            var unarchived = Boolean.TRUE.equals(ns.getBoolean("unarchived"));
++            if (archived && unarchived) {
++                throw new UserErrorException("Only one of --archived and --unarchived can be used.");
++            }
++            if (archived || unarchived) {
++                // ChatDeck: write the local archive flag and push it through storage sync
++                m.setContactArchived(recipient, archived);
++            }
+         } catch (IOException e) {
+             throw new IOErrorException("Update contact error: " + e.getMessage(), e);
+         } catch (UnregisteredRecipientException e) {
+diff --git a/src/main/java/org/asamk/signal/commands/UpdateGroupCommand.java b/src/main/java/org/asamk/signal/commands/UpdateGroupCommand.java
+index 7f93cf0..10e1fd3 100644
+--- a/src/main/java/org/asamk/signal/commands/UpdateGroupCommand.java
++++ b/src/main/java/org/asamk/signal/commands/UpdateGroupCommand.java
+@@ -77,6 +77,12 @@ public class UpdateGroupCommand implements JsonRpcLocalCommand {
+         subparser.addArgument("-e", "--expiration").type(int.class).help("Set expiration time of messages (seconds)");
+         subparser.addArgument("--member-label-emoji").help("Specify the emoji for the member label.");
+         subparser.addArgument("--member-label").help("Specify the string for the member label.");
++        subparser.addArgument("--archived")
++                .action(Arguments.storeTrue())
++                .help("Archive the group, synced to the linked devices");
++        subparser.addArgument("--unarchived")
++                .action(Arguments.storeTrue())
++                .help("Unarchive the group, synced to the linked devices");
+     }
+ 
+     GroupLinkState getGroupLinkState(String value) throws UserErrorException {
+@@ -130,6 +136,8 @@ public class UpdateGroupCommand implements JsonRpcLocalCommand {
+         var groupSendMessagesPermission = getGroupPermission(ns.getString("set-permission-send-messages"));
+         var memberLabelEmoji = ns.getString("member-label-emoji");
+         var memberLabelString = ns.getString("member-label");
++        var groupArchived = Boolean.TRUE.equals(ns.getBoolean("archived"));
++        var groupUnarchived = Boolean.TRUE.equals(ns.getBoolean("unarchived"));
+ 
+         try {
+             boolean isNewGroup = false;
+@@ -174,6 +182,13 @@ public class UpdateGroupCommand implements JsonRpcLocalCommand {
+                             Stream.concat(groupMessageResults.results().stream(), results.results().stream()).toList());
+                 }
+             }
++            if (groupArchived && groupUnarchived) {
++                throw new UserErrorException("Only one of --archived and --unarchived can be used.");
++            }
++            if (groupArchived || groupUnarchived) {
++                // ChatDeck: write the local archive flag and push it through storage sync
++                m.setGroupArchived(groupId, groupArchived);
++            }
+             outputResult(outputWriter, groupMessageResults, isNewGroup ? groupId : null);
+         } catch (AttachmentInvalidException e) {
+             throw new UserErrorException("Failed to add avatar attachment for group\": " + e.getMessage());

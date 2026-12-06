@@ -1,0 +1,146 @@
+name: jar
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [feat/archive-sync]
+    paths:
+      - 'patches/signal-cli-0.14.9-archive.patch'
+      - '.github/workflows/jar.yml'
+
+permissions:
+  contents: read
+
+env:
+  SIGNAL_CLI_VERSION: 0.14.9
+  SIGNAL_CLI_SHA256: c32b87f587198cbd277c9d71228716ee6047ee2b63e8e88728e8280d9407d65a
+  SIGNAL_CLI_COMMIT: 3997429779095ff3a2d64c877126e84fce9852aa
+  ARTIFACT_NAME: signal-cli-0.14.9-archive-patched
+
+jobs:
+  jar:
+    name: patched signal-cli jars
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Download official release and verify checksum
+        run: |
+          set -euo pipefail
+          url="https://github.com/AsamK/signal-cli/releases/download/v${SIGNAL_CLI_VERSION}/signal-cli-${SIGNAL_CLI_VERSION}.tar.gz"
+          curl -fsSL -o signal-cli.tar.gz "$url"
+          echo "${SIGNAL_CLI_SHA256}  signal-cli.tar.gz" | sha256sum -c -
+          mkdir -p build
+          tar -xzf signal-cli.tar.gz -C build
+          test -d "build/signal-cli-${SIGNAL_CLI_VERSION}/lib"
+          ls "build/signal-cli-${SIGNAL_CLI_VERSION}/lib" | wc -l
+
+      - name: Clone upstream source at the release tag
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "v${SIGNAL_CLI_VERSION}" https://github.com/AsamK/signal-cli.git src
+          head="$(git -C src rev-parse HEAD)"
+          echo "HEAD=$head"
+          test "$head" = "${SIGNAL_CLI_COMMIT}"
+
+      - name: Apply archive-sync patch
+        run: |
+          set -euo pipefail
+          cd src
+          git apply --verbose --check ../patches/signal-cli-0.14.9-archive.patch
+          git apply ../patches/signal-cli-0.14.9-archive.patch
+          git status --short
+
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '25'
+          distribution: temurin
+
+      - name: Compile only the patched classes
+        run: |
+          set -euo pipefail
+          lib="build/signal-cli-${SIGNAL_CLI_VERSION}/lib"
+          cp="$(ls "$lib"/*.jar | tr '\n' ':')"
+          mkdir -p out
+          javac -version
+          javac -nowarn -encoding UTF-8 -d out -cp "$cp" \
+            src/src/main/java/org/asamk/signal/commands/UpdateContactCommand.java \
+            src/src/main/java/org/asamk/signal/commands/UpdateGroupCommand.java \
+            src/lib/src/main/java/org/asamk/signal/manager/Manager.java \
+            src/lib/src/main/java/org/asamk/signal/manager/internal/ManagerImpl.java \
+            src/lib/src/main/java/org/asamk/signal/manager/helper/ContactHelper.java \
+            src/lib/src/main/java/org/asamk/signal/manager/helper/GroupHelper.java \
+            src/lib/src/main/java/org/asamk/signal/manager/helper/StorageHelper.java \
+            src/lib/src/main/java/org/asamk/signal/manager/storage/groups/GroupStore.java
+          find out -name '*.class' | sort
+
+      - name: Repack the two jars
+        run: |
+          set -euo pipefail
+          lib="build/signal-cli-${SIGNAL_CLI_VERSION}/lib"
+          rm -rf stage
+          mkdir -p stage/cli/org/asamk/signal/commands \
+                   stage/lib/org/asamk/signal/manager/internal \
+                   stage/lib/org/asamk/signal/manager/helper \
+                   stage/lib/org/asamk/signal/manager/storage/groups
+          cp out/org/asamk/signal/commands/UpdateContactCommand.class \
+             out/org/asamk/signal/commands/UpdateGroupCommand.class \
+             stage/cli/org/asamk/signal/commands/
+          cp out/org/asamk/signal/manager/Manager.class \
+             stage/lib/org/asamk/signal/manager/
+          cp out/org/asamk/signal/manager/internal/*.class \
+             stage/lib/org/asamk/signal/manager/internal/
+          cp out/org/asamk/signal/manager/helper/*.class \
+             stage/lib/org/asamk/signal/manager/helper/
+          cp out/org/asamk/signal/manager/storage/groups/GroupStore.class \
+             stage/lib/org/asamk/signal/manager/storage/groups/
+          ( cd stage/cli && jar uf "../../$lib/signal-cli-${SIGNAL_CLI_VERSION}.jar" . )
+          ( cd stage/lib && jar uf "../../$lib/libsignal-cli-${SIGNAL_CLI_VERSION}.jar" . )
+
+      - name: Self-check
+        run: |
+          set -euo pipefail
+          lib="build/signal-cli-${SIGNAL_CLI_VERSION}/lib"
+          echo "== new methods in jars =="
+          javap -p -cp "$lib/libsignal-cli-${SIGNAL_CLI_VERSION}.jar:$lib/*" org.asamk.signal.manager.Manager | grep -i archiv
+          javap -p -cp "$lib/libsignal-cli-${SIGNAL_CLI_VERSION}.jar:$lib/*" org.asamk.signal.manager.internal.ManagerImpl | grep -i archiv
+          echo "== command help =="
+          java -cp "$lib/*" org.asamk.signal.Main updateContact --help | tee contact-help.txt
+          grep -q -- '--archived' contact-help.txt
+          java -cp "$lib/*" org.asamk.signal.Main updateGroup --help | tee group-help.txt
+          grep -q -- '--archived' group-help.txt
+          echo "== entries present in jars =="
+          unzip -l "$lib/signal-cli-${SIGNAL_CLI_VERSION}.jar" | grep -E 'Update(Contact|Group)Command.class'
+          unzip -l "$lib/libsignal-cli-${SIGNAL_CLI_VERSION}.jar" | grep -E 'ManagerImpl(\$[0-9])?\.class|ContactHelper.class|GroupHelper.class|StorageHelper.class|GroupStore.class'
+
+      - name: Collect artifact
+        run: |
+          set -euo pipefail
+          lib="build/signal-cli-${SIGNAL_CLI_VERSION}/lib"
+          outdir="${ARTIFACT_NAME}"
+          mkdir -p "$outdir/lib"
+          cp "$lib/signal-cli-${SIGNAL_CLI_VERSION}.jar" "$lib/libsignal-cli-${SIGNAL_CLI_VERSION}.jar" "$outdir/lib/"
+          cp patches/signal-cli-0.14.9-archive.patch "$outdir/"
+          patch_sha="$(sha256sum patches/signal-cli-0.14.9-archive.patch | cut -d' ' -f1)"
+          {
+            echo "signal-cli: ${SIGNAL_CLI_VERSION}"
+            echo "signal-cli-commit: ${SIGNAL_CLI_COMMIT}"
+            echo "signal-cli-sha256: ${SIGNAL_CLI_SHA256}"
+            echo "patch: signal-cli-0.14.9-archive.patch"
+            echo "patch-sha256: ${patch_sha}"
+            echo "javac: $(javac -version 2>&1)"
+            echo "java: $(java -version 2>&1 | head -1)"
+            echo "built-at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            echo "run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+            echo "patched-classes:"
+            echo "  signal-cli-${SIGNAL_CLI_VERSION}.jar: org/asamk/signal/commands/{UpdateContactCommand,UpdateGroupCommand}.class"
+            echo "  libsignal-cli-${SIGNAL_CLI_VERSION}.jar: org/asamk/signal/manager/{Manager,internal/ManagerImpl,helper/ContactHelper,helper/GroupHelper,helper/StorageHelper,storage/groups/GroupStore}.class"
+            echo "new-cli-options: updateContact --archived/--unarchived; updateGroup --archived/--unarchived"
+          } > "$outdir/BUILD-INFO.txt"
+          ( cd "$outdir" && sha256sum lib/*.jar signal-cli-0.14.9-archive.patch > SHA256SUMS && cat SHA256SUMS )
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: signal-cli-0.14.9-archive-patched
+          path: signal-cli-0.14.9-archive-patched/
+          if-no-files-found: error
